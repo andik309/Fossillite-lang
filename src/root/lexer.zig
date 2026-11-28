@@ -19,11 +19,13 @@ pub const Token = struct {
         @"builtin @min",
         @"builtin @max",
 
-        @"macros #alignOf",
-        @"macros #sizeOf",
-
-        @"macros #subst",
-        @"macros #import",
+        @"intrinsic #alignOf",
+        @"intrinsic #sizeOf",
+        @"intrinsic #subst",
+        @"intrinsic #import",
+        @"intrinsic #if",
+        @"intrinsic #else",
+        @"intrinsic #switch",
 
         @"keyword struct",
         @"keyword func",
@@ -138,10 +140,10 @@ pub const Token = struct {
             break :generating_map map;
         };
 
-        pub const stringToMacrosTagMap = generating_map: {
+        pub const stringToIntrinsicTagMap = generating_map: {
             const kw_count = counting_kw: {
                 var keyword_count = 0;
-                for (@typeInfo(Tag).@"enum".fields) |field| if (std.mem.startsWith(u8, field.name, "macros ")) {
+                for (@typeInfo(Tag).@"enum".fields) |field| if (std.mem.startsWith(u8, field.name, "intrinsic ")) {
                     keyword_count += 1;
                 };
                 break :counting_kw keyword_count;
@@ -150,8 +152,8 @@ pub const Token = struct {
             var kvs: [kw_count]struct { []const u8, Tag } = undefined;
             var curr_kv = 0;
 
-            for (@typeInfo(Tag).@"enum".fields) |field| if (std.mem.startsWith(u8, field.name, "macros ")) {
-                kvs[curr_kv].@"0" = field.name["macros ".len..];
+            for (@typeInfo(Tag).@"enum".fields) |field| if (std.mem.startsWith(u8, field.name, "intrinsic ")) {
+                kvs[curr_kv].@"0" = field.name["intrinsic ".len..];
                 kvs[curr_kv].@"1" = @enumFromInt(field.value);
                 curr_kv += 1;
             };
@@ -570,9 +572,9 @@ pub const Lexer = struct {
                 switch (self.code[self.pos]) {
                     'a'...'z', 'A'...'Z', '_', '0'...'9' => continue :state .identifier,
                     else => {
-                        if (Token.Tag.stringToKeywordTagMap.get(self.code[result.loc.start..self.pos])) |kw| result.tag = kw;
-                        if (Token.Tag.stringToBuiltinTagMap.get(self.code[result.loc.start..self.pos])) |bi| result.tag = bi;
-                        if (Token.Tag.stringToMacrosTagMap.get(self.code[result.loc.start..self.pos])) |m| result.tag = m;
+                        if (Token.Tag.stringToKeywordTagMap.get(self.code[result.loc.start..self.pos]))     |kw| result.tag = kw;
+                        if (Token.Tag.stringToBuiltinTagMap.get(self.code[result.loc.start..self.pos]))     |bi| result.tag = bi;
+                        if (Token.Tag.stringToIntrinsicTagMap.get(self.code[result.loc.start..self.pos])) |intr| result.tag = intr;
                     },
                 }
             },

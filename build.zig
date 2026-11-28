@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
         .preferred_optimize_mode = .ReleaseFast,
     });
 
-    const mod = b.addModule("Shrimply", .{
+    const mod = b.addModule("Fossillite", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "shpl", .module = mod },
+                .{ .name = "fslt", .module = mod },
             },
         }),
     });

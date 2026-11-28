@@ -1,12 +1,14 @@
 const std = @import("std");
-const shpl = @import("shpl");
+const fslt = @import("fslt");
 
 pub fn main(init: std.process.Init) !void {
-    errdefer |err| if (err == std.mem.Allocator.Error.OutOfMemory) std.debug.print("buy more ram lol\n", .{});
+    errdefer |err| if (err == std.mem.Allocator.Error.OutOfMemory) std.debug.print("buy more random-access memory\n", .{});
 
-    const start = std.Io.Clock.now(.real, init.io);
+    // const start = std.Io.Clock.now(.real, init.io);
 
-    try shpl.inliner.inlineFile(try std.Io.Dir.cwd().openDir(init.io, "proj_example", .{}), init.io, init.gpa, "main.shpl");
+    const inliner = try fslt.inliner.inlineFile(try std.Io.Dir.cwd().openDir(init.io, "proj_example", .{}), init.io, init.gpa, "main.fslt");
+    
+    try fslt.restricter.restrict(inliner);
 
-    std.debug.print("\n{f}\n", .{ start.untilNow(init.io, .real) });
+    // std.debug.print("\n{f}\n", .{ start.untilNow(init.io, .real) });
 }
