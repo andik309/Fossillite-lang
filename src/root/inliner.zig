@@ -43,6 +43,28 @@ pub const TypeInfo = union(enum) {
                 },
             };
         }
+
+        pub const ParseStringToIntError = error {
+            LeadingZeros,
+            BitWidthTooLarge,
+        };
+
+        pub fn parseStringToInt(str: []const u8) ?ParseStringToIntError!Int {
+            if (str.len < 2) return null;
+            if (str[0] != 'u' and str[0] != 's') return null;
+            if (std.mem.findNone(u8, str[1..], "0123456789") != null) return null;
+            if (str[1] == '0' and str.len > 2) return error.LeadingZeros;
+
+            const bits: u16 = std.fmt.parseInt(u16, str[1..], 10) catch |err| switch (err) {
+                error.Overflow => return error.BitWidthTooLarge,
+                error.InvalidCharacter => unreachable,
+            };
+
+            return Int{
+                .bits = bits,
+                .signedness = switch (str[0]) { 'u' => .unsigned, 's' => .signed, else => unreachable },
+            };
+        }
     };
 
     pub const Struct = struct {
@@ -169,27 +191,94 @@ pub const Type = packed struct(u32) {
         std.debug.assert(self.modifier == .none);
         return self.index;
     }
+
+    /// (MAYBE_RENAME)
+    pub fn toFormatter(self: Type, pool: *const TypePool) Formatter {
+        return .{
+            .ty = self,
+            .pool = pool,
+        };
+    }
+
+    /// (MAYBE_RENAME)
+    pub const Formatter = struct {
+        ty: Type,
+        pool: *const TypePool,
+
+        pub fn format(self: Formatter, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            switch (self.ty.modifier) {
+                .none => {},
+                .ref => try writer.print("#ref ", .{}),
+                .ref_mut => try writer.print("#refmut ", .{}),
+            }
+
+            if (self.pool.getOptional(self.ty.index)) |type_info| switch (type_info) {
+                .@"int" => |type_d| {
+                    switch (type_d.signedness) {
+                        .signed => try writer.print("s{}", .{ type_d.bits }),
+                        .unsigned => try writer.print("u{}", .{ type_d.bits }),
+                    }
+                },
+
+                .@"int_literal" => {
+                    try writer.print("int_literal", .{});
+                },
+                .@"type" => {
+                    try writer.print("#Type", .{});
+                },
+
+                .@"void" => {
+                    try writer.print("void", .{});
+                },
+                .@"noreturn" => {
+                    try writer.print("noreturn", .{});
+                },
+
+                .@"struct" => {
+                    try writer.print("struct_{}", .{ self.ty.index });
+                },
+
+                .@"func" => {
+                    try writer.print("func_{}", .{ self.ty.index });
+                },
+            } else {
+                try writer.print("unregistered_{}", .{ self.ty.index });
+            }
+        }
+    };
 };
 
 
 
 pub const TypePool = struct {
     pool: std.ArrayList(PoolItem),
+    layouts: std.AutoHashMap(TypeIndex, TypeLayout),
+
+    pub const TypeLayout = struct {
+        comptime_size: ?std.math.big.int.Managed,
+        runtime_size: ?std.math.big.int.Managed,
+        runtime_alignment: ?std.math.big.int.Managed,
+
+        pub fn deinit(self: *TypeLayout) void {
+            if (self.comptime_size) |*ct_size| ct_size.deinit();
+            if (self.runtime_size) |*rt_size| rt_size.deinit();
+            if (self.runtime_alignment) |*rt_align| rt_align.deinit();
+        }
+    };
 
     pub const indexOfFirstPoolItem: TypeIndex = 131076;
 
     pub fn deinit(self: *TypePool, allocator: std.mem.Allocator) void {
-        for (self.pool.items) |pool_item| {
-            switch (pool_item) {
-                .@"struct" => |d| { d.deinit(allocator); },
-                .@"func"   => |d| { d.deinit(allocator); },
-            }
-        }
+        for (self.pool.items) |pool_item| pool_item.deinit(allocator);
         self.pool.deinit(allocator);
+
+        var it = self.layouts.valueIterator();
+        while (it.next()) |layout| layout.deinit();
+        self.layouts.deinit();
     }
 
     /// callee owns the result
-    pub fn get(self: TypePool, index: TypeIndex) TypeInfo {
+    pub fn getOptional(self: TypePool, index: TypeIndex) ?TypeInfo {
         return switch (index) {
             0...65535      => .{ .@"int" = .{ .bits = @truncate(index-0),     .signedness = .signed   } },
             65536...131071 => .{ .@"int" = .{ .bits = @truncate(index-65536), .signedness = .unsigned } },
@@ -202,12 +291,19 @@ pub const TypePool = struct {
             131075 => .@"noreturn",
 
             else => {
+                if (self.pool.items.len <= index-131076) return null;
+
                 switch (self.pool.items[index-131076]) {
                     .@"struct" => |d| return .{ .@"struct" = d },
                     .@"func" => |d| return .{ .@"func" = d },
                 }
             },
         };
+    }
+
+    /// callee owns the result
+    pub fn get(self: TypePool, index: TypeIndex) TypeInfo {
+        return self.getOptional(index).?;
     }
 
     /// callee owns `info`
@@ -274,6 +370,13 @@ pub const TypePool = struct {
     pub const PoolItem = union(enum) {
         @"struct": TypeInfo.Struct,
         @"func": TypeInfo.Func,
+
+        pub fn deinit(self: PoolItem, allocator: std.mem.Allocator) void {
+            switch (self) {
+                .@"struct" => |d| d.deinit(allocator),
+                .@"func"   => |d| d.deinit(allocator),
+            }
+        }
     };
 };
 pub const Inliner = struct {
@@ -281,7 +384,7 @@ pub const Inliner = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
 
-    pool: TypePool = .{ .pool = .empty },
+    pool: TypePool,
     cached_files: std.ArrayList(struct { file_path: []const u8, file_code: [:0]const u8, type_index: TypeIndex, span: Span }) = .empty,
 
     static_values: std.ArrayList(StaticValue) = .empty,
@@ -291,47 +394,67 @@ pub const Inliner = struct {
     instructions: std.ArrayList(Instruction) = .empty,
     instructions__source_locs: std.ArrayList(InstructionsSourceLoc) = .empty,
 
-    instructions__label_infos: std.AutoHashMap(usize, LabelInfo),
-
     inst_infos: std.AutoHashMap(usize, InstInfo),
 
 
     /// bridge beetwen inliner and restricter stages + caching previously computed things in inliner (~)  (MAYBE_RENAME)
     pub const InstInfo = struct {
-        already_evaluated: ?AlreadyEvaluated = null,
-        /// only for decls
-        decl_origin: ?DeclOrigin = null,
+        value_info: ?ValueInfo = null,
+        inst_specific: ?InstSpecific = null,
+        coerse_to: ?TypeIndex = null,
 
-        pub const AlreadyEvaluated = union(enum) {
+        pub const ValueInfo = union(enum) {
             known_value: ValueContainer,
             known_ty: Type,
 
-            pub fn deinit(self: InstInfo, allocator: std.mem.Allocator) void {
+            /// index of static_value
+            static_value: usize,
+            // /// index of instruction
+            // local_decl: usize,
+
+            pub fn deinit(self: ValueInfo, allocator: std.mem.Allocator) void {
                 switch (self) {
                     .known_value => |d| {
                         d.deinitFull(allocator);
                     },
                     .known_ty => {},
+                    .static_value => {},
                 }
             }
         };
+        pub const InstSpecific = union(enum) {
+            call: Call,
+            block: Block,
+            decl: Decl,
 
-        pub const DeclOrigin = union(enum) {
-            /// index of static_value
-            static_value: usize,
-            // /// index of instruction
-            // local_decl: usize,
+
+            pub const Call = union(enum) {
+                direct_call: u32,
+                ptr_call,
+            };
+
+            pub const Block = struct {
+                child_decls: []const usize
+            };
+
+            pub const Decl = struct {
+                parent_block: usize,
+            };
+
+            pub fn deinit(self: InstSpecific, allocator: std.mem.Allocator) void {
+                switch (self) {
+                    .call => {},
+                    .block => |d| {
+                        allocator.free(d.child_decls);
+                    },
+                    .decl => {},
+                }
+            }
         };
 
         pub fn deinit(self: InstInfo, allocator: std.mem.Allocator) void {
-            if (self.already_evaluated) |already_evaluated| {
-                switch (already_evaluated) {
-                    .known_ty => {},
-                    .known_value => |d| {
-                        d.deinitFull(allocator);
-                    },
-                }
-            }
+            if (self.value_info) |value_info| value_info.deinit(allocator);
+            if (self.inst_specific) |inst_specific| inst_specific.deinit(allocator);
         }
     };
 
@@ -341,19 +464,19 @@ pub const Inliner = struct {
         file_index: usize,
     };
 
-    pub const LabelInfo = struct {
-        name: []const u8,
+    // pub const LabelInfo = struct {
+    //     name: []const u8,
+    //
+    //     breaks_at: std.ArrayList(usize),
+    //     // continues_at: std.ArrayList(usize),
+    //
+    //     pub fn deinit(self: *LabelInfo, allocator: std.mem.Allocator) void {
+    //         allocator.free(self.name);
+    //         self.breaks_at.deinit(allocator);
+    //     }
+    // };
 
-        breaks_at: std.ArrayList(usize),
-        // continues_at: std.ArrayList(usize),
-
-        pub fn deinit(self: *LabelInfo, allocator: std.mem.Allocator) void {
-            allocator.free(self.name);
-            self.breaks_at.deinit(allocator);
-        }
-    };
-
-    pub const StaticValue = struct{
+    pub const StaticValue = struct {
         parent_ty: TypeIndex,
         value: Value,
 
@@ -455,66 +578,112 @@ pub const Inliner = struct {
     }
 
 
+
     pub fn putTypeToInstInfos(self: *Inliner, instruction_index: usize, ty: Type) !void {
         const entry = try self.inst_infos.getOrPutValue(instruction_index, .{});
 
-        if (entry.value_ptr.already_evaluated) |_| {
-            std.log.err("Inliner.putTypeToInstInfos(): attempt to replace type at {}", .{ instruction_index });
+        if (entry.value_ptr.value_info) |value_info| {
+            switch (value_info) {
+                .known_ty => {
+                    std.log.err("Inliner.putValueToInstInfos(): attempt to replace type with another type at {}", .{ instruction_index });
 
-            return error.AlreadyKnownType;
+                    return error.AlreadyKnown;
+                },
+                .known_value => |known_value| {
+                    if (known_value.ty != ty) {
+                        std.log.err("Inliner.putValueToInstInfos(): mismatch between given type and type of already known value at {}", .{ instruction_index });
+
+                        return error.TypeMismatch;
+                    } else {
+                        std.log.debug("Inliner.putValueToInstInfos(): attempt to replace value with type at {}", .{ instruction_index });
+                    }
+                },
+
+                .static_value => {
+                    std.log.err("Inliner.putValueToInstInfos(): attempt to replace static_decl_origin with type at {}", .{ instruction_index });
+
+                    return error.AlreadyKnown;
+                },
+            }
         } else {
             std.log.debug("Inliner.putTypeToInstInfos(): put type to {}", .{ instruction_index });
 
-            entry.value_ptr.already_evaluated = .{ .known_ty = ty };
+            entry.value_ptr.value_info = .{ .known_ty = ty };
         }
     }
 
     /// callee owns `value`
     pub fn putValueToInstInfos(self: *Inliner, instruction_index: usize, value: ValueContainer) !void {
+        errdefer value.deinitFull(self.gpa);
+
         const entry = try self.inst_infos.getOrPutValue(instruction_index, .{});
 
-        if (entry.value_ptr.already_evaluated) |already_evaluated| {
-            switch (already_evaluated) {
+        if (entry.value_ptr.value_info) |*value_info| {
+            switch (value_info.*) {
                 .known_ty => |known_ty| {
-                    if (known_ty != value.ty) return error.TypeMismatch;
+                    if (known_ty != value.ty) {
+                        std.log.err("Inliner.putValueToInstInfos(): mismatch between type of given value and already known type at {}", .{ instruction_index });
 
-                    entry.value_ptr.already_evaluated = .{ .known_value = value };
+                        return error.TypeMismatch;
+                    } else {
+                        std.log.debug("Inliner.putValueToInstInfos(): put value to {}", .{ instruction_index });
+
+                        value_info.* = .{ .known_value = value };
+                    }
                 },
                 .known_value => {
-                    return error.ValueIsAlreadyEvaluated;
+                    std.log.err("Inliner.putValueToInstInfos(): attempt to replace value with another value at {}", .{ instruction_index });
+
+                    return error.AlreadyKnown;
+                },
+
+                .static_value => {
+                    std.log.err("Inliner.putValueToInstInfos(): attempt to replace static_decl_origin with value at {}", .{ instruction_index });
+
+                    return error.AlreadyKnown;
                 },
             }
         } else {
-            entry.value_ptr.already_evaluated = .{ .known_value = value };
+            std.log.debug("Inliner.putValueToInstInfos(): put value to {}", .{ instruction_index });
+
+            entry.value_ptr.value_info = .{ .known_value = value };
         }
     }
 
-    pub fn putDeclOriginToInstInfos(self: *Inliner, instruction_index: usize, origin: InstInfo.DeclOrigin) !void {
-        const entry = try self.inst_infos.getOrPutValue(instruction_index, .{});
-
-        if (entry.value_ptr.decl_origin) |_| {
-            std.log.err("Inliner.putDeclOriginToInstInfos(): attempt to replace decl origin at {}", .{ instruction_index });
-
-            return error.DeclOriginIsAlreadyEvaluated;
-        } else {
-            std.log.debug("Inliner.putDeclOriginToInstInfos(): put decl origin at {}", .{ instruction_index });
-
-            entry.value_ptr.decl_origin = origin;
-        }
-    }
 
     pub fn getTypeFromInstInfos(self: *Inliner, instruction_index: usize) ?Type {
-        if (self.inst_infos.get(instruction_index)) |inst_info| if (inst_info.already_evaluated) |already_evaluated| {
-            std.log.debug("Inliner.getTypeFromInstInfos(): get type from {}", .{ instruction_index });
+        if (self.inst_infos.get(instruction_index)) |inst_info| {
+            if (inst_info.value_info) |value_info| {
+                switch (value_info) {
+                    .known_ty => |known_ty| {
+                        std.log.debug("Inliner.getTypeFromInstInfos(): got type from {}", .{ instruction_index });
 
-            switch (already_evaluated) {
-                .known_ty => |known_ty| return known_ty,
-                .known_value => |known_value| return known_value.ty,
+                        return known_ty;
+                    },
+                    .known_value => |known_value| {
+                        std.log.debug("Inliner.getTypeFromInstInfos(): got type from {} (from value)", .{ instruction_index });
+
+                        return known_value.ty;
+                    },
+
+                    .static_value => |static_value_index| switch (self.static_values.items[static_value_index].value) { // maybe it will always be .evaluated (TODO)
+                        .evaluated => |value| {
+                            std.log.debug("Inliner.getTypeFromInstInfos(): got type from {} (from static_decl_origin)", .{ instruction_index });
+
+                            return value.ty;
+                        },
+                        .unevaluated => {
+                            std.log.debug("Inliner.getTypeFromInstInfos(): attempt to get type from {} (from static_decl_origin)", .{ instruction_index });
+
+                            return null;
+                        },
+                    }
+                }
+            } else {
+                std.log.debug("Inliner.getTypeFromInstInfos(): attempt to get type from {}", .{ instruction_index });
+
+                return null;
             }
-        } else {
-            std.log.debug("Inliner.getTypeFromInstInfos(): attempt to get type from {}", .{ instruction_index });
-
-            return null;
         } else {
             std.log.debug("Inliner.getTypeFromInstInfos(): attempt to get type from {}", .{ instruction_index });
 
@@ -524,23 +693,38 @@ pub const Inliner = struct {
 
     /// callee owns the result
     pub fn getValueFromInstInfos(self: *Inliner, instruction_index: usize) ?ValueContainer {
-        if (self.inst_infos.get(instruction_index)) |inst_info| if (inst_info.already_evaluated) |already_evaluated| {
-            switch (already_evaluated) {
-                .known_ty => {
-                    std.log.debug("Inliner.getValueFromInstInfos(): attempt to get value from {}", .{ instruction_index });
+        if (self.inst_infos.get(instruction_index)) |inst_info| {
+            if (inst_info.value_info) |value_info| {
+                switch (value_info) {
+                    .known_ty => {
+                        std.log.debug("Inliner.getValueFromInstInfos(): attempt to get value from {} (from type)", .{ instruction_index });
 
-                    return null;
-                },
-                .known_value => |known_value| {
-                    std.log.debug("Inliner.getValueFromInstInfos(): get value from {}", .{ instruction_index });
+                        return null;
+                    },
+                    .known_value => |known_value| {
+                        std.log.debug("Inliner.getValueFromInstInfos(): got value from {}", .{ instruction_index });
 
-                    return known_value;
-                },
+                        return known_value;
+                    },
+
+                    .static_value => |static_value_index| switch (self.static_values.items[static_value_index].value) { // maybe it will always be .evaluated (TODO)
+                        .evaluated => |value| {
+                            std.log.debug("Inliner.getValueFromInstInfos(): got value from {} (from static decl origin)", .{ instruction_index });
+
+                            return value;
+                        },
+                        .unevaluated => {
+                            std.log.debug("Inliner.getValueFromInstInfos(): attempt to get value from {} (from static decl origin)", .{ instruction_index });
+
+                            return null;
+                        },
+                    },
+                }
+            } else {
+                std.log.debug("Inliner.getValueFromInstInfos(): attempt to get value from {}", .{ instruction_index });
+
+                return null;
             }
-        } else {
-            std.log.debug("Inliner.getValueFromInstInfos(): attempt to get value from {}", .{ instruction_index });
-
-            return null;
         } else {
             std.log.debug("Inliner.getValueFromInstInfos(): attempt to get value from {}", .{ instruction_index });
 
@@ -548,17 +732,34 @@ pub const Inliner = struct {
         }
     }
 
-    pub fn getDeclOriginFromInstInfos(self: *Inliner, instruction_index: usize) ?InstInfo.DeclOrigin {
-        if (self.inst_infos.get(instruction_index)) |inst_info| if (inst_info.decl_origin) |decl_origin| {
-            std.log.debug("Inliner.getDeclOriginFromInstInfos(): get declaration origin from {}", .{ instruction_index });
+    pub fn getStaticDeclOriginFromInstInfos(self: *Inliner, instruction_index: usize) ?usize {
+        if (self.inst_infos.get(instruction_index)) |inst_info| {
+            if (inst_info.value_info) |value_info| {
+                switch (value_info) {
+                    .known_ty => {
+                        std.log.debug("Inliner.getDeclOriginFromInstInfos(): attempt to get static decl origin from {} (from type)", .{ instruction_index });
 
-            return decl_origin;
-        } else {
-            std.log.debug("Inliner.getDeclOriginFromInstInfos(): attempt to get declaration origin from {}", .{ instruction_index });
+                        return null;
+                    },
+                    .known_value => {
+                        std.log.debug("Inliner.getDeclOriginFromInstInfos(): attempt to get static decl origin from {} (from value)", .{ instruction_index });
 
-            return null;
+                        return null;
+                    },
+
+                    .static_value => |static_value_index| {
+                        std.log.debug("Inliner.getDeclOriginFromInstInfos(): got static decl origin from {}", .{ instruction_index });
+
+                        return static_value_index;
+                    },
+                }
+            } else {
+                std.log.debug("Inliner.getDeclOriginFromInstInfos(): attempt to get value from {}", .{ instruction_index });
+
+                return null;
+            }
         } else {
-            std.log.debug("Inliner.getDeclOriginFromInstInfos(): attempt to get declaration origin from {}", .{ instruction_index });
+            std.log.debug("Inliner.getDeclOriginFromInstInfos(): attempt to get value from {}", .{ instruction_index });
 
             return null;
         }
@@ -625,6 +826,9 @@ pub const InlineTimeInterpreter = struct {
 
         pub const Compute = struct {
             index: usize,
+            coerce_to: ?TypeIndex = null,
+            remove_ref: bool = false,
+
             state: State = .start,
 
             pub const State = enum {
@@ -638,6 +842,8 @@ pub const InlineTimeInterpreter = struct {
                 const gpa = it_interpretator.inliner.gpa;
                 const instruction = it_interpretator.inliner.instructions.items[self.index];
 
+                if (self.coerce_to != null) return utils.todoAsError();
+
                 if (self.state == .start) {
 
                     if (it_interpretator.inliner.getValueFromInstInfos(self.index)) |known_value| {
@@ -647,7 +853,7 @@ pub const InlineTimeInterpreter = struct {
                         self.state = .asking_for_values;
                     }
 
-                } if (self.state == .returning_result) {
+                } else if (self.state == .returning_result and (instruction.tag != .identifier)) {
 
                     const result = job.values.pop().?;
 
@@ -661,7 +867,7 @@ pub const InlineTimeInterpreter = struct {
                     .struct_def => |d| switch (self.state) {
                         .asking_for_values => self.state = .computing,
                         .computing => {
-                            if (d.fields.len != 0) try utils.todoAsError();
+                            if (d.fields.len != 0) return utils.todoAsError();
 
                             const result: TypeInfo.Struct = .{
                                 .decls = try gpa.alloc(TypeInfo.StaticDecl, d.decls.len),
@@ -725,9 +931,9 @@ pub const InlineTimeInterpreter = struct {
                                 out.name = try gpa.dupe(u8, param.name);
                                 out.ty = (try job.values.pop().?.toTypeDeinitFull(gpa)).index; // TODO checks
                             }
-                            result.ret_ty =  (try job.values.pop().?.toTypeDeinitFull(gpa)).unwrap_to_index(); // TODO checks
+                            result.ret_ty = (try job.values.pop().?.toTypeDeinitFull(gpa)).unwrap_to_index(); // TODO checks
 
-                            const result_index: u32 = @truncate(it_interpretator.inliner.func_defs.items.len);
+                            const result_index: u32 = @truncate(it_interpretator.inliner.func_defs.items.len); // TODO checks
                             try it_interpretator.inliner.func_defs.append(gpa, result);
 
                             const result_ty_index: TypeIndex = try it_interpretator.inliner.pool.put(try result.getTypeInfo(gpa), gpa);
@@ -742,7 +948,37 @@ pub const InlineTimeInterpreter = struct {
                     .identifier => |d| switch (self.state) {
                         .asking_for_values => {
                             if (std.mem.eql(u8, d, "void")) {
+                                // TODO: @builtin
                                 try job.values.append(gpa, try .fromType(.from_index(comptime TypePool.getStatic(.@"void")), gpa));
+                            } else if (TypeInfo.Int.parseStringToInt(d)) |int_info| {
+                                try job.values.append(gpa, try .fromType(.from_index(TypePool.getStatic(.{
+                                    .@"int" = int_info catch |err| switch (err) {
+                                        error.LeadingZeros => {
+                                            const file_index = try it_interpretator.inliner.getFileIndexByInstructionIndex(self.index);
+
+                                            const file_code = it_interpretator.inliner.cached_files.items[file_index].file_code;
+                                            const file_path = it_interpretator.inliner.cached_files.items[file_index].file_path;
+
+                                            const code_span = Span{ .start = instruction.loc.start+1, .end = instruction.loc.start+2 };
+
+                                            // TODO: detecting multiple leading zeros
+
+                                            utils.highlightCode(file_code, file_path, code_span, "error: bit width contains leading zeros", .{});
+                                            return err;
+                                        },
+                                        error.BitWidthTooLarge => {
+                                            const file_index = try it_interpretator.inliner.getFileIndexByInstructionIndex(self.index);
+
+                                            const file_code = it_interpretator.inliner.cached_files.items[file_index].file_code;
+                                            const file_path = it_interpretator.inliner.cached_files.items[file_index].file_path;
+
+                                            const code_span = Span{ .start = instruction.loc.start+1, .end = instruction.loc.end };
+
+                                            utils.highlightCode(file_code, file_path, code_span, "error: bit width exceeds maximum of 65535", .{});
+                                            return err;
+                                        },
+                                    }
+                                })), gpa));
                             } else if (it_interpretator.getDeclsParent(job).getDecl(it_interpretator.inliner.*, d)) |decl| {
                                 switch (decl) {
                                     .static_value => |static_value_index| {
@@ -753,7 +989,8 @@ pub const InlineTimeInterpreter = struct {
                                             } }
                                         });
 
-                                        try it_interpretator.inliner.putDeclOriginToInstInfos(self.index, .{ .static_value = static_value_index });
+                                        const entry = try it_interpretator.inliner.inst_infos.getOrPutValue(self.index, .{});
+                                        entry.value_ptr.value_info = .{ .static_value = static_value_index };
                                     },
                                 }
                             } else {
@@ -773,12 +1010,19 @@ pub const InlineTimeInterpreter = struct {
                         .computing => {
                             self.state = .returning_result;
                         },
+                        .returning_result => {
+                            const result = job.values.pop().?;
+
+                            try job.parent.?.values.append(gpa, result);
+
+                            it_interpretator.finishJobAssumeDrained();
+                        },
                         else => unreachable,
                     },
 
                     inline else => |_, tag| {
                         std.debug.print("todo: {s}\n", .{ @tagName(tag) });
-                        try utils.todoAsError();
+                        return utils.todoAsError();
                     },
                 }
 
@@ -787,6 +1031,8 @@ pub const InlineTimeInterpreter = struct {
         };
         pub const ComputeType = struct {
             index: usize,
+            coerce_to: ?TypeIndex = null,
+            remove_ref: bool = false,
 
             state: State = .start,
 
@@ -796,6 +1042,8 @@ pub const InlineTimeInterpreter = struct {
                 stage0,
                 stage1,
                 stage2,
+                stage3,
+                stage4,
 
                 returning_value,
             };
@@ -813,7 +1061,7 @@ pub const InlineTimeInterpreter = struct {
                         self.state = .stage0;
                     }
 
-                } if (self.state == .returning_value) {
+                } if (self.state == .returning_value and (instruction.tag != .identifier and instruction.tag != .int)) {
 
                     const result = job.values.pop().?;
 
@@ -825,11 +1073,9 @@ pub const InlineTimeInterpreter = struct {
 
                 } else switch (instruction.tag) {
                     .struct_def => switch (self.state) {
-                        .start => {
-                            self.state = .stage0;
-                        },
-
                         .stage0 => {
+                            if (self.coerce_to != null) return utils.todoAsError(); // TODO
+
                             _ = try it_interpretator.appendJob(.{
                                 .parent = job,
                                 .specific = .{ .compute = .{
@@ -837,32 +1083,69 @@ pub const InlineTimeInterpreter = struct {
                                 } },
                             });
 
-                            self.state = .returning_value;
+                            self.state = .stage1;
                         },
+                        .stage1 => {
+                            const result = job.values.pop().?;
 
-                        .returning_value => {
-                            const type_index = job.values.pop().?.toTypeDeinitFull(gpa) catch unreachable;
-                            _ = &type_index;
+                            try job.values.append(gpa, try .fromType(result.typeOfDeinitFull(gpa), gpa)); // it's guaranteed that .type == comptime TypePool.getStatic(.@"type"); Just for the sake of clarity
 
-                            try job.parent.?.values.append(gpa, try .fromType(.from_index(comptime TypePool.getStatic(.@"type")), gpa));
-                            it_interpretator.finishJobAssumeDrained();
+                            self.state = .returning_value;
                         },
 
                         else => unreachable,
                     },
 
-                    // .func_def => {},
+                    .func_def => switch (self.state) {
+                        .stage0 => {
+                            if (self.coerce_to != null) return utils.todoAsError(); // TODO
+
+                            _ = try it_interpretator.appendJob(.{
+                                .parent = job,
+                                .specific = .{ .compute = .{
+                                    .index = self.index,
+                                } },
+                            });
+
+                            self.state = .stage1;
+                        },
+                        .stage1 => {
+                            const result = job.values.pop().?;
+
+                            try job.values.append(gpa, try .fromType(result.typeOfDeinitFull(gpa), gpa));
+
+                            self.state = .returning_value;
+                        },
+
+                        else => unreachable,
+                    },
 
                     .block => |instruction_d| switch (self.state) {
                         .stage0 => {
-                            for (instruction_d.body) |body_part| {
+                            if (self.coerce_to != null) return utils.todoAsError(); // TODO
+
+                            for (0..instruction_d.body.len) |body_part_i| {
                                 _ = try it_interpretator.appendJob(.{
                                     .parent = job,
                                     .specific = .{ .compute_ty = .{
-                                        .index = body_part.start,
+                                        .index = instruction_d.body[instruction_d.body.len-1-body_part_i].start,
                                     } },
                                 });
                             }
+
+                            var child_decls: std.ArrayList(usize) = .empty;
+
+                            for (instruction_d.body, 0..) |body_part, i| {
+                                if (it_interpretator.inliner.instructions.items[body_part.start].tag == .decl) {
+                                    const entry = try it_interpretator.inliner.inst_infos.getOrPutValue(self.index, .{});
+                                    entry.value_ptr.inst_specific = .{ .decl = .{ .parent_block = self.index } };
+
+                                    try child_decls.append(gpa, i);
+                                }
+                            }
+
+                            const entry = try it_interpretator.inliner.inst_infos.getOrPutValue(self.index, .{});
+                            entry.value_ptr.inst_specific = .{ .block = .{ .child_decls = try child_decls.toOwnedSlice(gpa) } };
 
                             self.state = .stage1;
                         },
@@ -871,17 +1154,19 @@ pub const InlineTimeInterpreter = struct {
                             var is_noreturn = false;
 
                             for (0..instruction_d.body.len) |i| {
-                                _ = &i; // it will be used for warnings/errors like 'unreachable code' (TODO)
+                                // warnings/errors like 'unreachable code' (TODO)
 
-                                switch (job.values.pop().?.toTypeDeinitFull(gpa) catch unreachable) {
+                                switch (job.values.items[i].toType() catch unreachable) {
                                     .from_index(comptime TypePool.getStatic(.@"void")) => {},
                                     .from_index(comptime TypePool.getStatic(.@"noreturn")) => {
                                         is_noreturn = true;
                                     },
 
-                                    else => try utils.todoAsError(),
+                                    else => return utils.todoAsError(), // warnings/errors like 'ignored non-void value' (TODO)
                                 }
                             }
+
+                            for (0..instruction_d.body.len) |_| job.values.pop().?.deinitFull(gpa);
 
                             if (is_noreturn) {
                                 try job.values.append(gpa, try .fromType(.from_index(comptime TypePool.getStatic(.@"noreturn")), gpa));
@@ -897,18 +1182,23 @@ pub const InlineTimeInterpreter = struct {
 
                     .call => |instruction_d| switch (self.state) {
                         .stage0 => {
+                            if (self.coerce_to != null) return utils.todoAsError(); // TODO
+
                             _ = try it_interpretator.appendJob(.{
                                 .parent = job,
-                                .specific = .{ .compute = .{
+                                .specific = .{ .compute_ty = .{
                                     .index = instruction_d.callee.start,
                                 } },
                             });
+
+                            if (instruction_d.args.len != 0) return utils.todoAsError();
 
                             for (instruction_d.args) |arg| {
                                 _ = try it_interpretator.appendJob(.{
                                     .parent = job,
                                     .specific = .{ .compute_ty = .{
                                         .index = arg.start,
+                                        .remove_ref = true,
                                     } }
                                 });
                             }
@@ -916,13 +1206,44 @@ pub const InlineTimeInterpreter = struct {
                             self.state = .stage1;
                         },
                         .stage1 => {
+                            const func_ty = try job.values.pop().?.toTypeDeinitFull(gpa);
+
+                            if (it_interpretator.inliner.pool.get(func_ty.index) == .@"func") {
+                                const job1 = try it_interpretator.appendJob(.{
+                                    .parent = job,
+                                    .specific = .{ .remove_ref_opt = .{} },
+                                });
+
+                                _ = try it_interpretator.appendJob(.{
+                                    .parent = job1,
+                                    .specific = .{ .compute = .{
+                                        .index = instruction_d.callee.start,
+                                    } },
+                                });
+
+                                self.state = .stage2;
+                            } else {
+                                const file_index = try it_interpretator.inliner.getFileIndexByInstructionIndex(self.index);
+
+                                const file_code = it_interpretator.inliner.cached_files.items[file_index].file_code;
+                                const file_path = it_interpretator.inliner.cached_files.items[file_index].file_path;
+
+                                const code_span = instruction.loc;
+
+                                utils.highlightCode(file_code, file_path, code_span, "error: call of uncallable (or pointer call, which is not implemented yet)", .{});
+                                return error.CallOfUncallable; // TODO error + pointer call
+                            }
+                        },
+                        .stage2 => {
                             const func = job.values.pop().?;
-                            std.debug.assert(it_interpretator.inliner.pool.get(func.ty.index) == .@"func");
                             const func_index: u32 = try func.withTy(.from_index(comptime TypePool.getStatic(.{ .@"int" = .fromZigIntType(u32) }))).toIntDeinitFull(u32, gpa);
 
-                            if (it_interpretator.inliner.func_defs.items[func_index].params.len != 0) try utils.todoAsError(); // TODO
+                            if (it_interpretator.inliner.func_defs.items[func_index].params.len != 0) return utils.todoAsError(); // TODO
 
                             try job.values.append(gpa, try .fromType(.from_index(it_interpretator.inliner.func_defs.items[func_index].ret_ty), gpa));
+
+                            const entry = try it_interpretator.inliner.inst_infos.getOrPutValue(self.index, .{});
+                            entry.value_ptr.inst_specific = .{ .call = .{ .direct_call = func_index } };
 
                             _ = try it_interpretator.appendJob(.{
                                 .parent = job,
@@ -931,18 +1252,223 @@ pub const InlineTimeInterpreter = struct {
                                 } }
                             });
 
-                            self.state = .stage2;
-                        },
-                        .stage2 => {
                             self.state = .returning_value;
                         },
 
                         else => unreachable,
                     },
 
+                    .identifier => |instruction_d| switch (self.state) {
+                        .stage0 => {
+                            if (self.coerce_to != null) return utils.todoAsError(); // TODO
+
+                            if (std.mem.eql(u8, instruction_d, "void")) {
+                                // TODO: @builtin
+                                try job.values.append(gpa, try .fromType(.from_index(comptime TypePool.getStatic(.@"void")), gpa));
+                            } else if (it_interpretator.getDeclsParent(job).getDecl(it_interpretator.inliner.*, instruction_d)) |decl| {
+                                switch (decl) {
+                                    .static_value => |static_value_index| {
+                                        _ = try it_interpretator.appendJob(.{
+                                            .parent = job,
+                                            .specific = .{ .get_static_value = .{
+                                                .index = static_value_index
+                                            } }
+                                        });
+
+                                        const entry = try it_interpretator.inliner.inst_infos.getOrPutValue(self.index, .{});
+                                        entry.value_ptr.value_info = .{ .static_value = static_value_index };
+                                    },
+                                }
+                            } else {
+                                const file_index = try it_interpretator.inliner.getFileIndexByInstructionIndex(self.index);
+
+                                const file_code = it_interpretator.inliner.cached_files.items[file_index].file_code;
+                                const file_path = it_interpretator.inliner.cached_files.items[file_index].file_path;
+
+                                const code_span = instruction.loc;
+
+                                utils.highlightCode(file_code, file_path, code_span, "error: use of undeclarated identifier `{f}`", .{ std.fmt.Alt([]const u8, utils.formatRawString){ .data = instruction_d } });
+                                return error.UseOfUndeclaratedIdentifier;
+                            }
+
+                            self.state = .stage1;
+                        },
+                        .stage1 => {
+                            try job.values.append(gpa, try .fromType(job.values.pop().?.typeOfDeinitFull(gpa), gpa));
+
+                            self.state = .returning_value;
+                        },
+                        .returning_value => {
+                            const result = job.values.pop().?;
+
+                            try job.parent.?.values.append(gpa, result);
+
+                            it_interpretator.finishJobAssumeDrained();
+                        },
+                        else => unreachable,
+                    },
+
+                    .decl => |instruction_d| switch (self.state) {
+                        .stage0 => {
+                            if (self.coerce_to != null) return utils.todoAsError(); // TODO
+
+                            if (instruction_d.ty) |ty| {
+                                _ = try it_interpretator.appendJob(.{
+                                    .parent = job,
+                                    .specific = .{ .compute = .{
+                                        .index = ty.start,
+                                        .remove_ref = true,
+                                    } },
+                                });
+
+                                self.state = .stage1;
+                            } else {
+                                _ = try it_interpretator.appendJob(.{
+                                    .parent = job,
+                                    .specific = .{ .compute_ty = .{
+                                        .index = instruction_d.value.start,
+                                        .remove_ref = true,
+                                    } },
+                                });
+
+                                self.state = .stage2;
+                            }
+                        },
+                        .stage1 => {
+                            const spec_ty = try job.values.pop().?.toTypeDeinitFull(gpa); // TODO: errors
+
+                            _ = try it_interpretator.appendJob(.{
+                                .parent = job,
+                                .specific = .{ .compute_ty = .{
+                                    .index = instruction_d.value.start,
+                                    .remove_ref = true,
+                                    .coerce_to = spec_ty.unwrap_to_index(), // TODO
+                                } },
+                            });
+
+                            _ = try it_interpretator.appendJob(.{
+                                .parent = job,
+                                .specific = .{ .size_of = .{
+                                    .ty_index = spec_ty.unwrap_to_index(), // TODO
+                                } },
+                            });
+
+                            self.state = .stage3;
+                        },
+                        .stage2 => {
+                            const value_ty = try job.values.getLast().toType();
+
+                            _ = try it_interpretator.appendJob(.{
+                                .parent = job,
+                                .specific = .{ .size_of = .{
+                                    .ty_index = value_ty.unwrap_to_index(),
+                                } },
+                            });
+
+                            self.state = .stage3;
+                        },
+                        .stage3 => {
+                            const value_ty = try job.values.pop().?.toTypeDeinitFull(gpa);
+
+                            if (it_interpretator.inliner.pool.layouts.get(value_ty.unwrap_to_index()).?.runtime_size == null) {
+                                if (instruction_d.ty) |ty| {
+                                    const file_index = try it_interpretator.inliner.getFileIndexByInstructionIndex(instruction_d.value.start);
+
+                                    const file_code = it_interpretator.inliner.cached_files.items[file_index].file_code;
+                                    const file_path = it_interpretator.inliner.cached_files.items[file_index].file_path;
+
+                                    const code_span = it_interpretator.inliner.instructions.items[ty.start].loc;
+
+                                    utils.highlightCode(file_code, file_path, code_span, "error: specified type ({f}) has no runtime size", .{ value_ty.toFormatter(&it_interpretator.inliner.pool) });
+                                    return error.TypeWithNoRuntimeSize;
+                                } else {
+                                    const file_index = try it_interpretator.inliner.getFileIndexByInstructionIndex(instruction_d.value.start);
+
+                                    const file_code = it_interpretator.inliner.cached_files.items[file_index].file_code;
+                                    const file_path = it_interpretator.inliner.cached_files.items[file_index].file_path;
+
+                                    const code_span = it_interpretator.inliner.instructions.items[instruction_d.value.start].loc;
+
+                                    utils.highlightCode(file_code, file_path, code_span, "error: this value has a type ({f}) with no runtime size", .{ value_ty.toFormatter(&it_interpretator.inliner.pool) });
+                                    return error.TypeWithNoRuntimeSize;
+                                }
+                            }
+
+                            try job.values.append(gpa, try .fromType(.from_index(comptime TypePool.getStatic(.@"void")), gpa));
+
+                            self.state = .returning_value;
+                        },
+                        else => unreachable,
+                    },
+
+                    .int => |instruction_d| switch (self.state) {
+                        .stage0 => {
+                            var data = try std.math.big.int.Managed.init(gpa);
+                            errdefer data.deinit();
+
+                            var base: u8 = 10;
+                            var has_base_prefix: bool = false;
+
+                            if (instruction_d.len > 2 and instruction_d[0] == '0') switch (std.ascii.toLower(instruction_d[0])) {
+                                'b' => {
+                                    base = 2;
+                                    has_base_prefix = true;
+                                },
+                                'x' => {
+                                    base = 16;
+                                    has_base_prefix = true;
+                                },
+                                else => {},
+                            };
+
+                            data.setString(base, if (has_base_prefix) instruction_d[2..] else instruction_d) catch |err| switch (err) {
+                                std.mem.Allocator.Error.OutOfMemory => return err,
+                                error.InvalidBase => unreachable,
+                                error.InvalidCharacter => unreachable,
+                            };
+
+                            if (self.coerce_to) |coerce_to| switch (it_interpretator.inliner.pool.get(coerce_to)) {
+                                .@"int" => |type_d| {
+                                    if (type_d.signedness != .unsigned) return utils.todoAsError();
+
+                                    const result = try gpa.alloc(u8, std.math.divCeil(usize, data.bitCountAbs(), 8) catch unreachable);
+
+                                    data.toConst().writeTwosComplement(result, .little);
+
+                                    try job.values.append(gpa, .{
+                                        .data = result,
+                                        .ty = .from_index(coerce_to)
+                                    });
+                                    data.deinit();
+                                },
+                                .@"int_literal" => {
+                                    try job.values.append(gpa, try .fromBigInt(data, gpa));
+                                },
+                                else => {
+                                    std.log.err("unable to coerce integer literal to type_{} (not an integer type)", .{ coerce_to });
+                                    return utils.todoAsError();
+                                },
+                            } else {
+                                try job.values.append(gpa, try .fromBigInt(data, gpa));
+                            }
+
+                            self.state = .returning_value;
+                        },
+                        .returning_value => {
+                            const value = job.values.pop().?;
+                            try it_interpretator.inliner.putValueToInstInfos(self.index, value);
+
+                            try job.parent.?.values.append(gpa, try .fromType(value.ty, gpa));
+
+                            it_interpretator.finishJobAssumeDrained();
+                        },
+                        else => unreachable,
+                    },
+
+
                     inline else => |_, tag| {
-                        std.debug.print("todo: {s}\n", .{ @tagName(tag) });
-                        try utils.todoAsError();
+                        std.debug.print("todo: {t}\n", .{ tag });
+                        return utils.todoAsError();
                     },
                 }
 
@@ -1003,7 +1529,7 @@ pub const InlineTimeInterpreter = struct {
                         if (job.values.getLast().ty == Type.from_index(comptime TypePool.getStatic(.@"type"))) { // TODO type modificators inheritance
                             self.state = .checking_ty_of_operand;
                         } else {
-                            try utils.todoAsError();
+                            return utils.todoAsError();
                         }
                     },
 
@@ -1017,7 +1543,7 @@ pub const InlineTimeInterpreter = struct {
 
                         const d: TypeInfo.Struct = switch (ty) {
                             .@"struct" => |d| d,
-                            else => { try utils.todoAsError(); unreachable; },
+                            else => return utils.todoAsError(),
                         };
 
                         const static_value_index = (d.getDeclByName(self.member) orelse return error.NoSuchDecl).static_value_index;
@@ -1136,6 +1662,7 @@ pub const InlineTimeInterpreter = struct {
                             .parent = job0,
                             .specific = .{ .compute_ty = .{
                                 .index = it_interpretator.inliner.func_defs.items[self.func_index].body.start,
+                                .remove_ref = true,
                             } },
                         });
 
@@ -1234,19 +1761,22 @@ pub const InlineTimeInterpreter = struct {
                         self.state = .stage1;
                     },
                     .stage1 => {
-                        const size_of = computing_size_of: {
-                            var tmp = try job.values.pop().?.toBigIntDeinitFull(gpa);
-                            defer tmp.deinit();
-
-                            break :computing_size_of try tmp.toInt(usize); // TODO: Errors
-                        };
                         const ty_index = job.values.getLast().ty.index;
                         const ref = try job.values.pop().?.toReferenceDeinitFull(gpa);
 
+                        const size_of = computing_size_of: {
+                            const ct_size = it_interpretator.inliner.pool.layouts.get(ty_index).?.comptime_size orelse {
+                                return error.AttemptToRemoveReferenceFromValueWithNoCtSize;
+                            };
+                            break :computing_size_of ct_size.toInt(usize) catch {
+                                return error.SizeExceedsHostLimits;
+                            };
+                        };
+
+
                         const result = ValueContainer{
                             .data = switch (ref.place) {
-                                .static_value => |static_value_index|
-                                    try gpa.dupe(u8, it_interpretator.inliner.static_values.items[static_value_index].value.evaluated.data[ref.offset..][0..size_of]),
+                                .static_value => |static_value_index| try gpa.dupe(u8, it_interpretator.inliner.static_values.items[static_value_index].value.evaluated.data[ref.offset..][0..size_of]),
                             },
                             .ty = .from_index(ty_index),
                         };
@@ -1265,28 +1795,65 @@ pub const InlineTimeInterpreter = struct {
             }
         };
 
-        pub const SizeOf = struct { // TODO
+        pub const SizeOf = struct {
             ty_index: TypeIndex,
 
             pub fn step(self: *SizeOf, job: *Job, it_interpretator: *InlineTimeInterpreter) !?ValueContainer {
-                const type_info = it_interpretator.inliner.pool.get(self.ty_index);
+                _ = &job;
 
                 const gpa = it_interpretator.inliner.gpa;
 
-                switch (type_info) {
-                    .@"int" => unreachable,
+                if (!it_interpretator.inliner.pool.layouts.contains(self.ty_index)) {
+                    const type_info = it_interpretator.inliner.pool.get(self.ty_index);
 
-                    .@"int_literal" => unreachable,
-                    .@"type" => unreachable,
+                    switch (type_info) {
+                        .@"int" => |d| {
+                            const byte_count: u16 = std.math.divCeil(u16, d.bits, 8) catch unreachable;
 
-                    .@"void" => unreachable,
-                    .@"noreturn" => unreachable,
+                            const alignment: u16 = switch (d.bits) {
+                                0 => 1,
+                                else => std.math.ceilPowerOfTwo(u16, byte_count) catch unreachable,
+                            };
 
-                    .@"struct" => unreachable,
+                            const rt_size: u16 = std.mem.alignForward(u16, byte_count, alignment);
 
-                    .@"func" => {
-                        try job.parent.?.values.append(gpa, try .fromBigInt(try .initSet(gpa, 4), gpa));
-                    },
+                            try it_interpretator.inliner.pool.layouts.putNoClobber(self.ty_index, .{
+                                .comptime_size = try .initSet(gpa, byte_count),
+                                .runtime_size = try .initSet(gpa, rt_size),
+                                .runtime_alignment = try .initSet(gpa, alignment),
+                            });
+
+                            // TODO: follow target ABI
+                        },
+
+                        .@"int_literal" => {
+                            try it_interpretator.inliner.pool.layouts.putNoClobber(self.ty_index, .{
+                                .comptime_size = try .initSet(gpa, @sizeOf(std.math.big.int.Managed)),
+                                .runtime_size = null,
+                                .runtime_alignment = null,
+                            });
+                        },
+                        .@"type" => {
+                            try it_interpretator.inliner.pool.layouts.putNoClobber(self.ty_index, .{
+                                .comptime_size = try .initSet(gpa, 4),
+                                .runtime_size = null,
+                                .runtime_alignment = null,
+                            });
+                        },
+
+                        .@"void" => return utils.todoAsError(),
+                        .@"noreturn" => return utils.todoAsError(),
+
+                        .@"struct" => return utils.todoAsError(),
+
+                        .@"func" => {
+                            try it_interpretator.inliner.pool.layouts.putNoClobber(self.ty_index, .{
+                                .comptime_size = try .initSet(gpa, 4),
+                                .runtime_size = null,
+                                .runtime_alignment = null,
+                            });
+                        },
+                    }
                 }
 
                 it_interpretator.finishJobAssumeDrained();
@@ -1694,10 +2261,11 @@ pub fn inlineFile(cwd: std.Io.Dir, io: std.Io, gpa: std.mem.Allocator, file_path
         .io = io,
         .gpa = gpa,
 
-        .instructions__label_infos = .init(gpa),
+        .pool = .{ .pool = .empty, .layouts = .init(gpa) },
 
         .inst_infos = .init(gpa),
     };
+    errdefer inliner.deinit();
 
     var it_interpretator: InlineTimeInterpreter = .{
         .inliner = &inliner,
@@ -1759,7 +2327,7 @@ pub fn inlineFile(cwd: std.Io.Dir, io: std.Io, gpa: std.mem.Allocator, file_path
                 std.debug.print(" : {}", .{ d.index });
             },
             .compute_ty => |d| {
-                std.debug.print(" : {}", .{ d.index });
+                std.debug.print(" : {} (.remove_ref={}, .coerce_to={?})", .{ d.index, d.remove_ref, d.coerce_to });
             },
             else => {},
         }

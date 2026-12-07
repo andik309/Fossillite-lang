@@ -11,6 +11,7 @@ const ASTNode = parser.ASTNode;
 pub const Instruction = struct {
     loc: Span,
     tag: Tag,
+    // TODO: add `parent: usize`
 
     pub const Tag = union(enum) {
         identifier: Identifier,
@@ -18,7 +19,6 @@ pub const Instruction = struct {
 
         decl: Decl,
         assign: Assign,
-        ret: Ret,
 
         call: Call,
 
@@ -60,7 +60,6 @@ pub const Instruction = struct {
                     allocator.free(d.name);
                 },
                 .assign => {},
-                .ret => {},
 
                 .call => |d| {
                     allocator.free(d.args);
@@ -103,9 +102,6 @@ pub const Instruction = struct {
                 .assign => |*d| {
                     d.target.shiftMut(dist, direction);
                     d.value.shiftMut(dist, direction);
-                },
-                .ret => |*d| {
-                    if (d.operand) |*operand| operand.shiftMut(dist, direction);
                 },
 
                 .call => |*d| {
@@ -151,8 +147,8 @@ pub const Lowerer = struct {
             .identifier => |d| {
                 try self.instructions.append(self.gpa, .{ .loc = node.loc, .tag = .{ .identifier = try self.gpa.dupe(u8, d) } });
             },
-            .string => try utils.todoAsError(),
-            .char => try utils.todoAsError(),
+            .string => return utils.todoAsError(),
+            .char => return utils.todoAsError(),
             .int => |d| {
                 try self.instructions.append(self.gpa, .{ .loc = node.loc, .tag = .{ .int = try self.gpa.dupe(u8, d) } });
             },
@@ -179,16 +175,6 @@ pub const Lowerer = struct {
                 };
 
                 self.instructions.items[result_index].tag = .{ .assign = result };
-            },
-            .ret => |d| {
-                const result_index = self.instructions.items.len;
-                try self.instructions.append(self.gpa, .{ .loc = node.loc, .tag = undefined });
-
-                const result: Instruction.Tag.Ret = .{
-                    .operand = try self.lowerOptionalNode(d.operand),
-                };
-
-                self.instructions.items[result_index].tag = .{ .ret = result };
             },
 
             .call => |d| {
@@ -223,7 +209,7 @@ pub const Lowerer = struct {
             },
 
             .struct_def => |d| {
-                if (d.fields.len != 0) try utils.todoAsError();
+                if (d.fields.len != 0) return utils.todoAsError();
                 const result_index = self.instructions.items.len;
                 try self.instructions.append(self.gpa, .{ .loc = node.loc, .tag = undefined });
 
@@ -243,7 +229,7 @@ pub const Lowerer = struct {
             .field => unreachable,
 
             .func_def => |d| {
-                if (d.params.len != 0) try utils.todoAsError();
+                if (d.params.len != 0) return utils.todoAsError();
 
                 const result_index = self.instructions.items.len;
                 try self.instructions.append(self.gpa, .{ .loc = node.loc, .tag = undefined });

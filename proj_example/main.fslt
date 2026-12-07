@@ -20,28 +20,23 @@
 // let muu #subst @min @"let" "string" 'c' 42
 // 67+67+677+677 == 1488
 
-let @"main" = func() void {
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    foo();
-    main();
+let @"main" = func(; void) // { let muu = 0; };
+{
+   let muu: u64 = 10;
+   foo.();
+   foo.();
+   foo.();
+   foo.();
+   main.();
+   (func(; void) {
+       main.();
+       foo.();
+   }).();
 };
 
-let foo = func() void {
-    foo();
+let foo = func(; void) {
+    foo.();
 };
 
 // let tmp = func(param1 ty1, param2 ty2; ret_ty) {};
+// let tmp = func(; ret_ty) {};

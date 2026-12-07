@@ -201,4 +201,4 @@ pub const TodoError = error {
 };
 
 pub fn todoAsPanic() noreturn { std.debug.panic("todo", .{}); }
-pub fn todoAsError() TodoError!void { return error.Todo; }
+pub fn todoAsError() TodoError { return error.Todo; }

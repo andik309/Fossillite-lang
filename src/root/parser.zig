@@ -23,7 +23,6 @@ pub const ASTNode = struct {
 
         decl: Decl,
         assign: Assign,
-        ret: Ret,
 
         call: Call,
 
@@ -48,7 +47,6 @@ pub const ASTNode = struct {
 
         pub const Decl = struct { name: []const u8, ty: ?*ASTNode, value: *ASTNode };
         pub const Assign = struct { target: *ASTNode, value: *ASTNode };
-        pub const Ret = struct { operand: ?*ASTNode };
 
         pub const Call = struct { callee: *ASTNode, args: []ASTNode };
 
@@ -118,6 +116,8 @@ const Parser = struct {
         }
     }
 
+
+
     pub fn parseFile(self: *Parser) !ASTNode {
         var decls: std.ArrayList(ASTNode) = .empty;
         defer decls.deinit(self.gpa);
@@ -142,38 +142,24 @@ const Parser = struct {
     }
     // <file> ::= (<declaration>)*
 
-    pub fn parseFullStatement(self: *Parser) anyerror!ASTNode {
-        const result = try self.parseStatement();
-        _ = try self.eat(.@"punct ;");
+    pub fn parseStatement(self: *Parser) anyerror!ASTNode {
+        var result = try self.parseFullExpression();
+
+        if (self.accept(.@"op =")) |loc| {
+            const value = try (try self.parseFullExpression()).cac(self.arena.allocator());
+
+            result = ASTNode{
+                .loc = loc,
+                .tag = .{ .assign = .{
+                    .target = try result.cac(self.arena.allocator()),
+                    .value = value,
+                } },
+            };
+        }
 
         return result;
     }
-    // <full_statement> ::= <statement> ";"
-
-    pub fn parseStatement(self: *Parser) anyerror!ASTNode {
-        switch (self.peek().tag) {
-            .@"keyword let" => return try self.parseDeclaration(),
-            else => {
-                var result = try self.parseFullExpression();
-
-                if (self.accept(.@"op =")) |loc| {
-                    const value = try (try self.parseFullExpression()).cac(self.arena.allocator());
-
-                    result = ASTNode{
-                        .loc = loc,
-                        .tag = .{ .assign = .{
-                            .target = try result.cac(self.arena.allocator()),
-                            .value = value,
-                        } },
-                    };
-                }
-
-                return result;
-            }
-        }
-    }
-    // <statement> ::= <declaration>
-    //               | <full_expression> "=" <full_expression>
+    // <statement> ::= <full_expression> "=" <full_expression>
     //               | <full_expression>
 
     pub fn parseDeclaration(self: *Parser) anyerror!ASTNode {
@@ -208,108 +194,82 @@ const Parser = struct {
     // <declaration> ::= "let" <identifier> (":" <full_statement>)? "=" <full_expression>
 
     pub fn parseFullExpression(self: *Parser) anyerror!ASTNode {
-        if (self.peek().tag == .@"keyword return") {
-            const loc = self.take().loc;
-
-            if (self.peek().tag == .@"punct ;") {
-                return .{
-                    .loc = loc,
-                    .tag = .{ .ret = .{
-                        .operand = null,
-                    } },
-                };
-            } else {
-                const operand = try (try self.parseFullExpression()).cac(self.arena.allocator());
-
-                return .{
-                    .loc = loc,
-                    .tag = .{ .ret = .{
-                        .operand = operand,
-                    } },
-                };
-            }
-        }
-        else return try self.parseExprLogicOr();
+        return try self.parseExprLogicOr();
     }
     // <full_expression> ::= <expr_logic_logic_or>
-    //                     | "return" (<full_expression>)?
+    //                     | "break" (<full_expression>)?   (TODO)
+    //                     | "if" "(" <full_expression> ")" <statement> ("else" <statement>)?   (TODO)
+    //                     | "switch" "(" <full_expression> ")" "{" _ "}"   (TODO)
+    //                     | "while" "(" <full_expression> ")" "|" _ "|" <statement> ("else" <statement>)   (TODO)
+    //                     | "for" "(" <full_expression> ")" "|" _ "|" <statement> ("else" <statement>)   (TODO)
 
     pub fn parseExprLogicOr(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprLogicXor();
         return result;
     }
     pub fn parseExprLogicXor(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprLogicAnd();
         return result;
     }
     pub fn parseExprLogicAnd(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprBitwise();
         return result;
     }
-    // <expr_logic_or>  ::= <expr_logic_logic_xor> ("||" <expr_logic_logic_xor>)*
-    // <expr_logic_xor> ::= <expr_logic_logic_and> ("^^" <expr_logic_logic_and>)*
-    // <expr_logic_and> ::= <expr_bitwise> ("&&" <expr_bitwise>)*
+    // <expr_logic_or>  ::= <expr_logic_logic_xor> ("||" <expr_logic_logic_xor>)*   (TODO)
+    // <expr_logic_xor> ::= <expr_logic_logic_and> ("^^" <expr_logic_logic_and>)*   (TODO)
+    // <expr_logic_and> ::= <expr_bitwise> ("&&" <expr_bitwise>)*   (TODO)
 
     pub fn parseExprBitwise(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprEquality();
         return result;
     }
-    // <expr_bitwise>  ::= <expr_equality> (("|" | "^" | "&") <expr_equality>)*
+    // <expr_bitwise>  ::= <expr_equality> (("|" | "^" | "&") <expr_equality>)*   (TODO)
 
     pub fn parseExprEquality(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprComparison();
         return result;
     }
     pub fn parseExprComparison(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprShift();
         return result;
     }
-    // <expr_equality> ::= <expr_comparison> (("==" | "!=") <expr_comparison>)*
-    // <expr_comparison> ::= <expr_shift> (("<" | "<=" | ">" | ">=") <expr_shift>)*
+    // <expr_equality> ::= <expr_comparison> (("==" | "!=") <expr_comparison>)*   (TODO)
+    // <expr_comparison> ::= <expr_shift> (("<" | "<=" | ">" | ">=") <expr_shift>)*   (TODO)
 
     pub fn parseExprShift(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprAdditive();
         return result;
     }
     pub fn parseExprAdditive(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprMultiplicative();
         return result;
     }
     pub fn parseExprMultiplicative(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprPrefix();
         return result;
     }
-    // <expr_shift> ::= <expr_additive> (("<<" | ">>") <expr_additive>)*
-    // <expr_additive> ::= <expr_multiplicative> (("+" | "-") <expr_multiplicative>)*
-    // <expr_multiplicative> ::= <expr_prefix> (("*" | "/" | "%") <expr_prefix>)*
+    // <expr_shift> ::= <expr_additive> (("<<" | ">>") <expr_additive>)*   (TODO)
+    // <expr_additive> ::= <expr_multiplicative> (("+" | "-") <expr_multiplicative>)*   (TODO)
+    // <expr_multiplicative> ::= <expr_prefix> (("*" | "/" | "%") <expr_prefix>)*   (TODO)
 
     pub fn parseExprPrefix(self: *Parser) anyerror!ASTNode {
-        // TODO
         const result = try self.parseExprPostfix();
         return result;
     }
     // <expr_prefix> ::= <expr_postfix>
-    //                 | "-" <expr_prefix>
-    //                 | "+" <expr_prefix>
-    //                 | "~" <expr_prefix>
-    //                 | "!" <expr_prefix>
-    //                 | "&" <expr_prefix>
+    //                 | "-" <expr_prefix>   (TODO)
+    //                 | "+" <expr_prefix>   (TODO)
+    //                 | "~" <expr_prefix>   (TODO)
+    //                 | "!" <expr_prefix>   (TODO)
+    //                 | "&" <expr_prefix>   (TODO)
 
     pub fn parseExprPostfix(self: *Parser) anyerror!ASTNode {
         // TODO
         var result = try self.parseExprPrimary();
 
-        while (true) {
+        while (self.accept(.@"punct .")) |loc| {
             const peeked = self.peek();
+
             switch (peeked.tag) {
                 .@"delim (" => {
                     self.drop();
@@ -328,24 +288,30 @@ const Parser = struct {
                         out.* = arg;
                     }
 
-                    result = ASTNode{ .loc = peeked.loc, .tag = .{ .call = .{
+                    result = ASTNode{ .loc = loc, .tag = .{ .call = .{
                         .callee = try result.cac(self.arena.allocator()),
                         .args = result_args,
                     } } };
                 },
-                else => break,
+
+                else => {
+                    utils.highlightCode(self.code, self.file_path, peeked.loc, "parser error: expected token `delim (`, found {f}", .{ peeked.tag });
+                    return error.ParsingError;
+                },
             }
         }
 
         return result;
     }
     // <expr_postfix> ::= <expr_primary>
-    //                  | <expr_postfix> "(" (<full_expression> ("," <full_expression>)* ","?)? ")"
-    //                  | <expr_postfix> "[" <full_expression> "]"
+    //                  | <expr_postfix> "." "(" (<full_expression> ("," <full_expression>)* ","?)? ")"
+    //                  | <expr_postfix> "." "[" <full_expression> "]"   (TODO)
     //                  | <expr_postfix> "." <identifier>
-    //                  | <expr_postfix> ".*"
-    //                  | <expr_postfix> ".?"
-    //                  | <expr_postfix> ".!"
+    //                  | <expr_postfix> ".*"   (TODO)
+    //                  | <expr_postfix> ".?"   (TODO)
+    //                  | <expr_postfix> ".!"   (TODO)
+    //                  | <expr_postfix> "." "{" values "}" // tuple init   (TODO)
+    //                  | <expr_postfix> "." "{" .fields = values "}" // struct init   (TODO)
 
     pub fn parseExprPrimary(self: *Parser) anyerror!ASTNode {
         const taken = self.take();
@@ -386,12 +352,26 @@ const Parser = struct {
                 };
             },
 
+            .@"delim (" => {
+                const node = try self.parseFullExpression();
+
+                _ = try self.eat(.@"delim )");
+
+                return node;
+            },
+
             .@"delim {" => {
                 var body: std.ArrayList(ASTNode) = .empty;
                 defer body.deinit(self.gpa);
 
                 while (self.accept(.@"delim }") == null) {
-                    const body_part = try self.parseFullStatement();
+                    const body_part = if (self.peek().tag == .@"keyword let")
+                        try self.parseDeclaration()
+                    else
+                        try self.parseStatement();
+
+                    _ = try self.eat(.@"punct ;");
+
                     try body.append(self.gpa, body_part);
                 }
 
@@ -405,34 +385,56 @@ const Parser = struct {
 
             .@"keyword func" => {
                 var params: std.ArrayList(ASTNode) = .empty;
+                defer params.deinit(self.gpa);
+                var ret_ty: ?ASTNode = null;
 
                 _ = try self.eat(.@"delim (");
 
-                while (self.peek().tag != .@"delim )") {
-                    const param = try self.parseFuncParam();
-                    try params.append(self.gpa, param.*);
+                // REWRITE: maybe there is a way to do this much cleaner
 
-                    if (self.accept(.@"punct ,") == null) break;
+                if (self.accept(.@"delim )") == null) {
+                    if (self.accept(.@"punct ;")) |_| {
+                        ret_ty = try self.parseFullExpression();
+                        _ = try self.eat(.@"delim )");
+                    } else {
+                        try params.append(self.gpa, try self.parseFuncParam());
+
+                        while (true) {
+                            const taken1 = self.take();
+
+                            switch (taken1.tag) {
+                                .@"delim )" => break,
+                                .@"punct ," => {
+                                    if (self.accept(.@"delim )")) |_| break;
+                                    try params.append(self.gpa, try self.parseFuncParam());
+                                },
+                                .@"punct ;" => {
+                                    ret_ty = try self.parseFullExpression();
+                                    _ = try self.eat(.@"delim )");
+                                },
+                                else => {
+                                    utils.highlightCode(self.code, self.file_path, taken1.loc, "parser error: unexpected token - token `{f}`", .{ taken1.tag });
+                                    return error.ParsingError;
+                                },
+                            }
+                        }
+                    }
                 }
-
-                _ = try self.eat(.@"delim )");
-
-                const ret_ty = try (try self.parseFullExpression()).cac(self.arena.allocator());
 
                 const body = try (try self.parseStatement()).cac(self.arena.allocator());
 
                 return .{
                     .loc = taken.loc,
                     .tag = .{ .func_def = .{
-                        .params = try params.toOwnedSlice(self.gpa),
-                        .ret_ty = ret_ty,
+                        .params = try self.arena.allocator().dupe(ASTNode, params.items),
+                        .ret_ty = (try ASTNode.caco(ret_ty, self.arena.allocator())).?, // TODO: remove this `.?`
                         .body = body,
                     } },
                 };
             },
 
             else => {
-                utils.highlightCode(self.code, self.file_path, taken.loc, "parser error: found unexpected token - {f}", .{ taken.tag });
+                utils.highlightCode(self.code, self.file_path, taken.loc, "parser error: unexpected token - token `{f}`", .{ taken.tag });
                 return error.ParsingError;
             }
         }
@@ -441,26 +443,32 @@ const Parser = struct {
     //                  | <string_literal>
     //                  | <int_literal>
     //                  | "(" <full_expression> ")"
-    //                  | "{" <full_statement>* "}"
-    //                  | "if" "(" <full_expression> ")" <statement> ("else" <statement>)?
-    //                  | "switch" "(" <full_expression> ")" "{" "}"
-    //                  | "while" "(" <full_expression> ")" "|" "|" "{" "}" ("else" <statement>)
-    //                  | "for" "(" <full_expression> ")" (".." <full_expression>) "|" "|" "{" "}" ("else" <statement>)
+    //                  | "{" (<full_statement> | (<declaration> ";"))* "}"
     //                  | "func" "(" (<func_param> ("," <func_param>)* ","?)? ")" ":" <full_expression> <statement>
     //                  | "fn" "(" (<full_expression> ("," <full_expression>)* ","?)? ")" ":" <full_expression>
     //                  | "struct" "{" ((pub)? <declaration>)*  "}"
-    //                  | "." (<full_expression>)?  "{" value "}"  // tuple init
-    //                  | "." (<full_expression>)?  "{" .field = value "}"  // struct init
     //                  | ":" "(" ")" // tuple
 
-    pub fn parseFuncParam(self: *Parser) !*ASTNode {
-        _ = self;
+    pub fn parseFuncParam(self: *Parser) !ASTNode {
+        const name_loc = try self.eat(.identifier);
+        const name = self.parseIdentifier(name_loc) catch |err| switch (err) {
+            error.InvalidString => {
+                utils.highlightCode(self.code, self.file_path, self.tokens[self.pos-1].loc, "parser error: invalid string literal", .{});
+                return err;
+            },
+            else => return err,
+        };
 
-        try utils.todoAsError();
-        unreachable;
+        const ty = try self.parseFullExpression();
+
+        return .{ .loc = name_loc, .tag = .{ .param = .{
+            .name = name,
+            .ty = try ty.cac(self.arena.allocator()),
+        } } };
     }
     // <func_param> ::= <identifier> ":" <full_expression>
 
+    /// (MAYBE_RENAME)
     pub fn parseIdentifier(self: *Parser, loc: Span) ![]const u8 {
         return switch (self.code[loc.start]) {
             '@' => blk: {
@@ -499,7 +507,7 @@ pub fn unescapeString(str: []const u8, allocator: std.mem.Allocator) ![]const u8
         '\\' => {
             try ret.append(allocator, switch (str[pos+1]) {
                 '\'' => 39, '\"' => 34, 'n' => 10, 'r' => 13, 't' => 9, '0' => 0,
-                else => unreachable, // "else => continue :state .invalid," in lexer.zig
+                else => unreachable, // `else => continue :state .invalid,` in lexer.zig
             });
             pos += 2;
         },

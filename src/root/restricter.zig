@@ -38,7 +38,14 @@ pub const Restricter = struct {
 
 
     pub fn restrict_func(self: *Restricter, index: usize) !void {
+        std.debug.print("restricting func {}\n", .{ index });
+
         var body: std.ArrayList(RestrictedInstruction) = .empty;
+        errdefer {
+            for (body.items) |instr| instr.deinit(self.inliner.gpa);
+            body.deinit(self.inliner.gpa);
+        }
+
         var restriction_actions: std.ArrayList(struct{ usize, bool }) = .empty;
         defer restriction_actions.deinit(self.inliner.gpa);
         try restriction_actions.append(self.inliner.gpa, .{ self.inliner.func_defs.items[index].body.start, false });
@@ -52,12 +59,10 @@ pub const Restricter = struct {
 
             switch (self.inliner.instructions.items[restriction_actions.items[curr_action_index].@"0"].tag) {
                 .identifier => {
-                    switch (self.inliner.getDeclOriginFromInstInfos(restriction_actions.items[curr_action_index].@"0").?) {
-                        .static_value => |static_value_index| {
-                            try index_mapping.put(restriction_actions.items[curr_action_index].@"0", body.items.len);
-                            try body.append(self.inliner.gpa, .{ .static_value_ref = .{ .static_value_index = static_value_index } });
-                        },
-                    }
+                    const static_value_index = self.inliner.getStaticDeclOriginFromInstInfos(restriction_actions.items[curr_action_index].@"0").?; // TODO local decls
+
+                    try index_mapping.put(restriction_actions.items[curr_action_index].@"0", body.items.len);
+                    try body.append(self.inliner.gpa, .{ .static_value_ref = .{ .static_value_index = static_value_index } });
 
                     _ = restriction_actions.pop();
                 },
@@ -68,22 +73,38 @@ pub const Restricter = struct {
                 // .ret => |d| {},
 
                 .call => |d| {
+                    // TODO: using inliner.inst_infos
+
+                    const inst_info = self.inliner.inst_infos.get(restriction_actions.items[curr_action_index].@"0").?;
+
                     if (!restriction_actions.items[curr_action_index].@"1") {
-                        // for (0..d.args.len) |i| try restriction_actions.append(self.inliner.gpa, .{ d.args[d.args.len-1-i].start, false }); TODO
-                        try restriction_actions.append(self.inliner.gpa, .{ d.callee.start, false });
+                        switch (inst_info.inst_specific.?.call) {
+                            .direct_call => {},
+                            .ptr_call => {
+                                return utils.todoAsError(); // TODO
+                            },
+                        }
+
+                        if (d.args.len != 0) return utils.todoAsError(); // TODO
+                        for (0..d.args.len) |i| try restriction_actions.append(self.inliner.gpa, .{ d.args[d.args.len-1-i].start, false });
 
                         restriction_actions.items[curr_action_index].@"1" = true;
-                    } else {
-                        const args = try self.inliner.gpa.alloc(usize, d.args.len);
-                        for (args, d.args) |*out, arg| out.* = index_mapping.get(arg.start).?;
+                    } else switch (inst_info.inst_specific.?.call) {
+                        .direct_call => |func_index| {
+                            const args = try self.inliner.gpa.alloc(usize, d.args.len);
+                            for (args, d.args) |*out, arg| out.* = index_mapping.get(arg.start).?;
 
-                        try index_mapping.put(restriction_actions.items[curr_action_index].@"0", body.items.len);
-                        try body.append(self.inliner.gpa, .{ .call_ref = .{
-                            .instr = index_mapping.get(d.callee.start).?,
-                            .args = args,
-                        } });
+                            try index_mapping.put(restriction_actions.items[curr_action_index].@"0", body.items.len);
+                            try body.append(self.inliner.gpa, .{ .call_index = .{
+                                .func_index = func_index,
+                                .args = args,
+                            } });
 
-                        _ = restriction_actions.pop();
+                            _ = restriction_actions.pop();
+                        },
+                        .ptr_call => {
+                            return utils.todoAsError(); // TODO
+                        },
                     }
                 },
 
@@ -109,9 +130,14 @@ pub const Restricter = struct {
 
                 // .func_def => |d| {},
 
-                else => try utils.todoAsError(),
+                else => |_, tag| {
+                    std.debug.print("todo: {t}\n", .{ tag });
+                    return utils.todoAsError();
+                },
             }
         }
+
+
 
         self.restricted_functions[index].body = try body.toOwnedSlice(self.inliner.gpa);
         self.restricted_functions[index].params = try self.inliner.gpa.alloc(inliner.TypeIndex, 0); // TODO
@@ -121,7 +147,7 @@ pub const Restricter = struct {
 pub const RestrictedInstruction = union(enum) {
     int: Int,
 
-    call_ref: CallRef,
+    call_index: CallIndex,
 
     static_value_ref: StaticValueRef,
 
@@ -133,32 +159,25 @@ pub const RestrictedInstruction = union(enum) {
         value: []const u8, // .len = std.math.divCeil(bits, 8)
     };
 
-    /// for optimizer
+
     pub const CallIndex = struct { func_index: usize, args: []const usize };
-    pub const CallRef   = struct { instr: usize, args: []const usize };
     pub const CallPtr   = struct { instr: usize, args: []const usize };
 
     pub const StaticValueRef   = struct { static_value_index: usize };
-    /// for optimizer
     pub const StaticValuePtr   = struct { static_value_index: usize };
-    /// for optimizer
     pub const StaticValuePlain = struct { static_value_index: usize };
 
     pub const FuncRef = struct { func_index: usize };
-    /// for optimizer
     pub const FuncPtr = struct { func_index: usize };
 
     pub const RemoveRef = struct { instr: usize };
     pub const AddressOf = struct { instr: usize };
 
     pub const Assign = struct { target: usize, value: usize };
-    /// for optimizer
     pub const AssignStaticValue = struct { static_value_index: usize, value: usize };
 
-    /// for optimizer
     pub const GetLocalDeclPlain = struct { decl_instr: usize };
     pub const GetLocalDeclRef   = struct { decl_instr: usize };
-    /// for optimizer
     pub const GetLocalDeclPtr   = struct { decl_instr: usize };
 
     pub const Block = struct {
@@ -167,29 +186,41 @@ pub const RestrictedInstruction = union(enum) {
 
     pub const Decl = struct { name: []const u8, mutable: bool, initializer: usize, parent_block: usize };
 
-    pub fn deinit(self: RestrictedInstruction, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: RestrictedInstruction, allocator: std.mem.Allocator) void {
         switch (self) {
             .int => |d| {
-                gpa.free(d.value);
+                allocator.free(d.value);
             },
-        
-            .call_ref => |d| {
-                gpa.free(d.args);
+
+            .call_index => |d| {
+                allocator.free(d.args);
             },
-        
+
             .static_value_ref => {},
-        
+
             .block => {},
         }
     }
 };
 
-pub fn restrict(inliner_: inliner.Inliner) !void {
+pub fn restrictFile(cwd: std.Io.Dir, io: std.Io, gpa: std.mem.Allocator, file_path: []const u8) !void {
+    const inliner_ = try inliner.inlineFile(cwd, io, gpa, file_path);
+
     var restricter: Restricter = .{
         .inliner = inliner_,
         .restricted_functions = try inliner_.gpa.alloc(Restricter.Func, inliner_.func_defs.items.len),
     };
     defer restricter.deinit();
+
+    // TODO: this is a stub, it's needed because if an error is encountered in `restricter.restrict_func(i)` the program aborts with 'Segmentation fault at address 0xffffffffffffffff'
+    for (restricter.restricted_functions) |*func| {
+        func.body = try gpa.alloc(RestrictedInstruction, 0);
+        func.params = try gpa.alloc(inliner.TypeIndex, 0);
+    }
+
+    for (restricter.inliner.func_defs.items, 0..) |func, i| {
+        std.debug.print("func {} : {any}\n", .{ i, func });
+    }
 
     for (0..restricter.restricted_functions.len) |i| {
         try restricter.restrict_func(i);
@@ -204,8 +235,8 @@ pub fn restrict(inliner_: inliner.Inliner) !void {
                 .block => |d| {
                     std.debug.print("block: {}\n", .{ d });
                 },
-                .call_ref => |d| {
-                    std.debug.print("call_ref: {}\n", .{ d });
+                .call_index => |d| {
+                    std.debug.print("call_index: {}\n", .{ d });
                 },
                 .int => |d| {
                     std.debug.print("int: {}\n", .{ d });

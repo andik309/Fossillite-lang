@@ -29,15 +29,10 @@ Requires Zig 0.16.
 - Other operators:
 
   ```
-  Zig                 -> Fossillite
+  Zig      -> Fossillite
 
-  !operand            -> ~operand (! on a bool does the same as ~ on a u1)
-  operand and operand -> operand and operand, operand & operand (see below for why they differ)
-  operand or operand  -> operand or operand, operand | operand (see below)
-  n/a                 -> n/a, operand ^ operand (don't see below, there is only one variant)
+  !operand -> ~operand (! on a bool does the same as ~ on a u1)
   ```
-
-  [About weird boolean operators](#bools-and-boolean-operators)
 
 - Mutability (~~stolen~~ mostly copied from Rust):
 
@@ -57,7 +52,7 @@ Requires Zig 0.16.
   function type: fn(param_ty1, param_ty2, ...; return_ty)
   // Zig:        fn(param_ty1, param_ty2, ...) return_ty
 
-  // if the return type is omitted, it defaults to void
+  // if the return type is omitted, it defaults to void (u0)
   ```
 
   ```
@@ -135,7 +130,7 @@ There are some major restrictions compared to runtime (these apply only to the i
 
 ## Bools and boolean operators
 
-Bools are mentioned in [Builtins and intrinsics](#builtins-and-intrinsics) and they are the reason for some of the [slightly weird syntax](#slightly-weird-syntax) of boolean operators.
+Bools are mentioned in [Builtins and intrinsics](#builtins-and-intrinsics).
 
 Under the hood, `bool` is basically `u1` (just to avoid creating another type for it).
 
